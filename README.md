@@ -1,5 +1,7 @@
 # Local lead finder + website pitch
 
+![cover](assets/cover.png)
+
 Find local businesses (any city, any niche) that have no website or a weak one, score them as leads, build each one a free personalised one-page preview site, and write the outreach message that links to it. Use when a freelancer or agency wants web-design clients, asks for leads in a city, or wants a pitch that gets replies instead of cold spam.
 
 An agent skill in the open **SKILL.md** format. It works with Claude Code, Codex CLI, Cursor, Gemini CLI, VS Code Copilot and other agents that load skills.
