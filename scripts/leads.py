@@ -1,5 +1,6 @@
-"""Score local-business leads and build a personalised preview page for each.
+"""Check, score and build a personalised preview page for local-business leads.
 
+  python leads.py check leads.csv                      -> leads_checked.csv (dead, parked or hijacked domains)
   python leads.py score leads.csv                      -> leads_ranked.csv
   python leads.py previews leads_ranked.csv --top 10 --out previews/
 """
@@ -7,9 +8,18 @@ import argparse
 import csv
 import html
 import re
+import socket
+import ssl
+import string
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-FIELDS = ["name", "niche", "city", "phone", "email", "listing_url", "website", "rating", "reviews", "notes"]
+FIELDS = ["name", "niche", "city", "phone", "email", "listing_url", "website", "rating", "reviews", "notes",
+          "business_type", "site_status", "site_note"]
 
 NICHE = {
     "dentist": ("Gentle, modern dental care for the whole family",
@@ -35,8 +45,15 @@ def score(row):
     s, why = 0, []
     site = (row.get("website") or "").strip().lower()
     note = (row.get("notes") or "").lower()
+    status = (row.get("site_status") or "").strip().lower()
     if not site:
         s += 50; why.append("no website")
+    elif status in ("dead", "parked"):
+        s += 45; why.append(f"website is {status}")
+    elif status == "suspicious":
+        s += 40; why.append("domain may be hijacked - check by hand")
+    elif status == "bad certificate":
+        s += 30; why.append("security certificate error")
     elif any(k in note for k in ("broken", "not mobile", "outdated", "old site", "no https", "slow")):
         s += 30; why.append("weak website")
     elif site.startswith("http://"):
@@ -57,6 +74,87 @@ def score(row):
         s += 5
     tier = "hot" if s >= 60 else "warm" if s >= 30 else "skip"
     return s, tier, "; ".join(why)
+
+
+PARKED = re.compile(r"domain (?:name )?(?:is|may be) for sale|buy this domain|this domain (?:is parked|has expired)|"
+                    r"parked (?:free|domain)|domain has expired|sedoparking|parkingcrew|hugedomains|"
+                    r"dan\.com/buy-domain|renew (?:this|your) domain", re.I)
+SPAM = re.compile(r"\b(?:online casino|casino bonus|slot gacor|judi|togel|sportsbook|sports betting|viagra|cialis|"
+                  r"payday loans?|escorts?|porn|replica watches)\b", re.I)
+GENERIC = {"the", "and", "ltd", "limited", "llp", "llc", "inc", "co", "company", "services", "service", "group"}
+
+
+def host_of(url):
+    try:
+        h = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return h[4:] if h.startswith("www.") else h
+
+
+def check_site(url, name):
+    """-> (status, note). Reads one page as text; nothing on it is run."""
+    if "://" not in url:
+        url = "http://" + url
+    if not url.lower().startswith(("http://", "https://")) or not host_of(url):
+        return "unknown", "not a web address"
+    try:
+        socket.getaddrinfo(host_of(url), 443)
+    except (socket.gaierror, UnicodeError):
+        try:
+            socket.getaddrinfo("www." + host_of(url), 443)
+        except (socket.gaierror, UnicodeError):
+            return "dead", "domain does not resolve (expired, or mistyped in the listing)"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; site-check)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            final, body = res.geturl(), res.read(400_000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410) or e.code >= 500:
+            return "dead", f"home page returns error {e.code} - open it by hand to confirm"
+        return "unknown", f"site refused the check ({e.code}) - open it by hand"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        if isinstance(getattr(e, "reason", e), ssl.SSLError):
+            return "bad certificate", "browser will show a security warning"
+        return "unknown", "no answer - try it by hand"
+    except Exception:
+        return "unknown", "could not read the page - open it by hand"
+    title = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    title = html.unescape(re.sub(r"\s+", " ", title.group(1))).strip()[:80] if title else ""
+    text = html.unescape(re.sub(r"<script\b.*?</script>|<style\b.*?</style>|<[^>]+>", " ", body, flags=re.I | re.S))
+    words = [w for w in re.findall(r"[a-z0-9]+", (name or "").lower().replace("'", "")) if len(w) > 2 and w not in GENERIC]
+    flat = norm(text + title + host_of(final))
+    named = not words or any(w in flat for w in words)
+    if PARKED.search(title) or (PARKED.search(body) and len(text.split()) < 400):
+        return "parked", f"parking or for-sale page: '{title}'"
+    spam = SPAM.search(title) or (SPAM.search(text) if not named else None)
+    if spam:
+        return "suspicious", f"unrelated content ('{spam.group(0).lower()}') - do not send anyone this link"
+    if not named:
+        moved = f", redirects to {host_of(final)}" if host_of(final) != host_of(url) else ""
+        return "unknown", f"business name not found on the page{moved} - open it by hand"
+    return "ok", ""
+
+
+def cmd_check(a):
+    try:
+        socket.getaddrinfo("example.com", 443)
+    except socket.gaierror:
+        raise SystemExit("No internet connection, so every site would look dead. Nothing was written.")
+    rows = list(csv.DictReader(open(a.csv, encoding="utf-8-sig")))
+    sites = [(r.get("website") or "").strip() for r in rows]
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda x: check_site(x[0], x[1].get("name")) if x[0] else ("", ""), zip(sites, rows)))
+    counts = {}
+    for r, site, (r["site_status"], r["site_note"]) in zip(rows, sites, results):
+        if site:
+            counts[r["site_status"]] = counts.get(r["site_status"], 0) + 1
+            print(f"{r['site_status']:16s} {(r.get('name') or '')[:32]:32s} {site}  {r['site_note']}")
+    dest = Path(a.csv).with_name(Path(a.csv).stem + "_checked.csv")
+    with open(dest, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+        w.writeheader(); w.writerows(rows)
+    print(f"-> {dest}  {counts}")
 
 
 def cmd_score(a):
@@ -116,11 +214,11 @@ def cmd_previews(a):
         if r.get("rating"):
             rating = f'<p class="stars">★ {e["rating"]} <small style="color:#fff">({e["reviews"]} reviews)</small></p>'
         page = PAGE.format(
-            name=e["name"], city=e["city"] or "your area", niche_label=e["niche"].title() or "Local business",
+            name=e["name"], city=e["city"] or "your area", niche_label=html.escape(string.capwords(r.get("niche") or "")) or "Local business",
             hero=hero, phone=e["phone"] or "[phone]", tel=re.sub(r"[^\d+]", "", r.get("phone") or ""),
             rating_html=rating, color=COLORS[i % len(COLORS)],
             cards="".join(f'<div class="card"><b>{html.escape(s)}</b><p>[One line about this service]</p></div>' for s in services),
-            map_q=html.escape(f'{r.get("name", "")} {r.get("city", "")}'.replace(" ", "+")),
+            map_q=urllib.parse.quote_plus(f'{r.get("name") or ""} {r.get("city") or ""}'.strip()),
         )
         slug = re.sub(r"[^a-z0-9]+", "-", (r.get("name") or f"lead-{i}").lower()).strip("-")
         (out / slug).mkdir(exist_ok=True)
@@ -129,13 +227,16 @@ def cmd_previews(a):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check"); c.add_argument("csv")
     s = sub.add_parser("score"); s.add_argument("csv")
     p = sub.add_parser("previews"); p.add_argument("csv"); p.add_argument("--top", type=int, default=10)
     p.add_argument("--out", default="previews")
     a = ap.parse_args()
-    {"score": cmd_score, "previews": cmd_previews}[a.cmd](a)
+    {"check": cmd_check, "score": cmd_score, "previews": cmd_previews}[a.cmd](a)
 
 
 if __name__ == "__main__":
